@@ -1,0 +1,200 @@
+# PT-USDe 循环贷 + 闪电贷 自动化合约
+
+**版本**：v1.1
+**更新日期**：2025-08-01
+**作者**：Your Name / Team
+
+---
+
+## 一、项目背景与目标
+
+在 Pendle 平台上，PT-USDe（如 `PT-USDe-25SEP2025`）提供固定年化收益（例如 14%）。
+将 PT 质押到 Aave（或 Morpho）可借出 USDe，再用借出的 USDe mint 出更多 PT，如此循环可显著放大收益。
+本项目目标：
+
+1. **一键化**：用户只需在交易中输入本金、循环轮次、目标 LTV，合约自动完成：闪电贷 → mint PT/YT → 质押 PT → 借 USDe → 循环 N 次 → 将 aPT+YT 发回用户 → 还闪电贷。
+2. **安全可控**：最大轮次限制、only allowlist PT、闪电贷失败自动回滚。
+3. **最小准备工作**：只需预存本金 USDe，无需额外流动性或手动中途操作。
+
+---
+
+## 二、前期调研资料与准备
+
+### 1. 网络与环境
+
+* **网络**：以太坊主网
+* **合约部署账户**：热钱包或多签，建议带有最小权限
+* **RPC**：可选 Infura/Alchemy、或自建节点
+
+### 2. 依赖合约地址 & ABI
+
+| 协议               | 功能                              | 合约地址                                         | ABI 来源                                       |
+| ---------------- | ------------------------------- | -------------------------------------------- | -------------------------------------------- |
+| **Pendle**       | MarketRouter（mint PT/YT）        | `0x888888888889758F76e7103c6CbF23ABbF58F946` | `@pendle/core/artifacts/MarketRouter.json`   |
+| **Pendle**       | SY-USDe Token (sPT)             | `0x...SY-USDe-25SEP2025`                     | `@pendle/core/artifacts/SY-USDe.json`        |
+| **Pendle**       | PT-USDe Token (PT)              | `0x...PT-USDe-25SEP2025`                     | `@pendle/core/artifacts/PT-USDe.json`        |
+| **Aave V3**      | Pool (supply/borrow/EMode)      | `0x...AAVEPOOL...`                           | `@aave/protocol-v3/artifacts/contracts/...`  |
+| **Aave V3**      | PoolConfigurator / EModeManager | `0x...CONFIG...`                             | 同上                                           |
+| **Morpho**       | Flashloan Provider              | `0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb` | `@morpho/artifacts/MorphoFlashLoan.json`     |
+| **Chainlink**    | USDe/USD Aggregator             | `0x...CHAINLINK_USDE_USD...`                 | `@chainlink/contracts/.../AggregatorV3.json` |
+| **Own Contract** | PTUsdeLooper (待部署)              | —                                            | —                                            |
+
+> **备注**：请验证每个地址在主网的最新版本；ABI 可从对应 NPM 包或 Etherscan Verified 合约下载。
+
+### 3. 用户权限列表
+
+* **Owner**：部署并管理合约
+* **RiskAdmin/PoolAdmin**：可调整 E-mode、紧急停止
+
+### 4. 合约配置参数
+
+* **最大循环轮次**：例如 `10`
+* **允许的 PT 列表**：数组，可增删
+* **默认 LTV**：建议 `85%`，经测试安全边际最佳
+
+---
+
+## 三、技术栈与工具
+
+| 层级    | 技术/库              | 说明          |
+| ----- | ----------------- | ----------- |
+| 智能合约  | Solidity ^0.8.19  | 合约开发        |
+| 测试    | Foundry 或 Hardhat | 单元测试／模拟链测试  |
+| 区块链交互 | ethers.js v6      | 脚本调用，构建事务   |
+| 本地脚本  | Node.js v18+      | 部署脚本、执行脚本   |
+| 环境管理  | dotenv-safe       | 环境变量校验、私钥隔离 |
+| 安全审计  | Slither / MythX   | 静态分析与常见漏洞检测 |
+| CI/CD | GitHub Actions    | 自动化编译、测试、部署 |
+
+---
+
+## 四、系统设计与实现方案
+
+### 4.1 合约架构
+
+```
+┌────────────────┐          ┌─────────────┐
+│    PTUsdeLooper│◀─flashloan─▶│  Morpho     │
+│ ┌────────────┐│             └─────────────┘
+│ │ loopWith...││
+│ │ executeOp… ││              ┌─────────────┐
+│ └────────────┘│──mint PT/YT─▶│ PendleRouter│
+│                │             └─────────────┘
+│                │             ┌─────────────┐
+│                │─supply PT──▶│   AavePool  │─borrow USDe──▶: repeat
+└────────────────┘             └─────────────┘
+```
+
+### 4.2 核心流程函数
+
+#### `function loopWithFlashLoan(uint256 X, uint8 N, uint256 ltvbps) external`
+
+* **校验**：`X>0 && N<=MAX_LOOPS && ltvbps<=MAX_LTV`
+* **转账**：`USDe.transferFrom(msg.sender, address(this), X)`
+* **计算** `Y = flashLoanAmount(X,N,ltvbps)`
+* **调用** `morpho.flashLoan(address(this), USDE, Y)`
+
+#### `function executeOperation(...) external`
+
+* **mint PT+YT**：`PendleRouter.mint(USDE, X+Y, minShares, ... )`
+* **存入 PT**：`aavePool.supply(PT, shares, address(this), 0)`
+* **enable E-Mode**：`poolConfigurator.setUserEMode(...)`
+* **借出 USDe**：`aavePool.borrow(USDE, Y, variableRate, 0, address(this))`
+* **回吐 aPT+YT**：`aPT.transfer(user, X+Y)` & `YT.transfer(user, X+Y)`
+* **偿还闪电贷**：`USDe.approve(morpho, Y + premium)`
+
+---
+
+## 五、部署与测试
+
+1. **环境准备**
+
+   ```bash
+   cp .env.example .env
+   # .env 只存URL、地址、allowlist keys，不存私钥
+   ```
+2. **合约编译**
+
+   ```bash
+   forge build   # or npx hardhat compile
+   ```
+3. **单元测试 & 模拟**
+
+   * 测试闪电贷逻辑、循环次数边界
+   * 验证 E-mode 生效、借款限额
+4. **主网部署**
+
+   * GitHub Actions 自动部署到 Etherscan 验证
+   * 提交 Admin multisig 审批
+
+---
+
+## 六、后续优化与监控
+
+* **事件上报**：每轮循环、闪电贷成功、失败均 `emit` 事件
+* **Dashboard**：Grafana + Prometheus 监控 HealthFactor、Gas 使用
+* **策略升级**：支持多种 PT 资产、可配置折扣 / 执行偏好
+
+---
+
+**以上即为详尽的需求文档与技术方案**，覆盖了前期准备、合约地址与 ABI 列表、技术栈选型、架构设计、核心流程与部署测试步骤。如需对接前端脚本、监控脚本或示例代码片段，可在此基础上继续细化。
+
+
+---- 
+  🏗️ 已完成的组件：
+
+  1. 核心智能合约 (contracts/PTUsdeLooper.sol)
+    - 闪电贷集成 (Morpho)
+    - Pendle PT/YT铸造
+    - Aave V3 供应/借贷
+    - 循环执行逻辑
+    - 安全控制和权限管理
+  2. 接口定义 (contracts/interfaces/IInterfaces.sol)
+    - 所有外部协议接口
+    - 标准化的合约交互
+  3. 部署脚本 (scripts/deploy.js)
+    - 自动化部署流程
+    - Gas估算和优化
+    - 部署信息记录
+  4. 测试脚本 (scripts/test-fork.js)
+    - 主网fork测试
+    - 完整流程验证
+  5. 单元测试 (test/PTUsdeLooper.test.js)
+    - 参数验证测试
+    - 管理员功能测试
+    - 错误处理测试
+  6. 配置文件
+    - Hardhat配置
+    - 环境变量模板
+    - Package.json更新
+
+  🔧 使用方法：
+
+  # 1. 安装依赖
+  npm install
+
+  # 2. 配置环境变量
+  cp contracts-env.example .env
+  # 编辑.env文件填入必要信息
+
+  # 3. 编译合约
+  npm run compile
+
+  # 4. 运行测试
+  npm run contract:test
+
+  # 5. Fork测试 (需要RPC)
+  npm run test:fork
+
+  # 6. 部署到主网
+  npm run deploy:mainnet
+
+  💡 核心特性：
+
+  - 一键操作: 用户只需调用一个函数即可完成复杂的循环策略
+  - 零成本闪电贷: 使用Morpho的免费闪电贷
+  - 安全设计: 多重验证、重入保护、暂停机制
+  - 参数可控: 支持1-10轮循环，LTV最高90%
+  - 管理员功能: PT白名单、紧急控制、参数调整
+
+  合约已经准备好部署和使用！需要我协助部署或进一步优化吗？
